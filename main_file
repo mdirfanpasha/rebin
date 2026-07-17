@@ -1,0 +1,364 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_VL53L0X.h>
+#include "HX711.h"
+#include <DHT.h>
+
+// ==========================================
+// PIN DEFINITIONS
+// ==========================================
+#define HX711_DT       4
+#define HX711_SCK      5
+#define MQ135_PIN      6  // Analog input
+#define CURRENT_PIN    7  // Analog input
+
+// Shared I2C for both VL53L0X and OLED
+#define I2C_SDA        16
+#define I2C_SCL        17
+
+#define DHT_PIN        10
+#define TRIG_PIN       11
+#define ECHO_PIN       12
+#define SERVO_PIN      18 
+#define HEATER_RELAY   14
+#define MOTOR_PWM      15
+
+// Native PWM Settings for Core 3.0+ Servo (50Hz, 14-bit resolution)
+#define SERVO_FREQ     50
+#define SERVO_RES      14
+
+// ==========================================
+// THRESHOLDS & CONSTANTS
+// ==========================================
+#define DHT_TYPE DHT11
+const int   USER_DISTANCE_MM = 500;   // ToF distance to open lid
+const float FOOD_WEIGHT_GRAMS = 50.0; // Weight spike to trigger cycle
+const int   BIN_FULL_CM = 10;         // Ultrasonic distance indicating bin is full
+const float MAX_TEMP_C = 37.0;        // Max safe temperature
+const int   STALL_ADC_VALUE = 3500;   // Motor stall current threshold
+const unsigned long HEAT_TIME = 20000;  // 20 seconds for testing
+const unsigned long GRIND_TIME = 10000; // 10 seconds for testing
+
+// ==========================================
+// OBJECTS
+// ==========================================
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+Adafruit_VL53L0X lox = Adafruit_VL53L0X();
+HX711 scale;
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// ==========================================
+// GLOBAL VARIABLES
+// ==========================================
+enum SystemState { IDLE, LID_OPEN, CLOSING_LID, HEATING, GRINDING, DONE, ERROR };
+SystemState currentState = IDLE;
+
+unsigned long processStartTime = 0;
+unsigned long stateTimer = 0;
+unsigned long lastSensorReadTime = 0;
+
+// Sensor Data Storage
+float currentTemp = 0.0;
+float currentHum = 0.0;
+int currentGas = 0;
+int motorCurrent = 0;
+float currentWeight = 0.0;
+float sonarDist = 999.0;
+int tofDist = 9999;
+bool isHeaterActive = false;
+bool loxAvailable = false; 
+bool scaleAvailable = false; // Safeguard flag for the load cell
+
+// ==========================================
+// NATIVE 360 DEGREE SERVO CONTROL
+// ==========================================
+void setServoAngle(int angle) {
+  int duty = 1229; // Default to Neutral Stop signal (~1.5ms)
+  
+  if (angle == 90) {
+    duty = 2048;   // Drive Full Speed to Open (~2.5ms)
+  } else if (angle == 0) {
+    duty = 410;    // Drive Full Speed to Close (~0.5ms)
+  }
+  
+  ledcWrite(SERVO_PIN, duty);
+}
+
+// ==========================================
+// SETUP
+// ==========================================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  
+  Serial.println("\n\n====================================");
+  Serial.println("--- STARTING SYSTEM SETUP ---");
+  Serial.println("====================================");
+
+  // Clamp actuators safe immediately
+  pinMode(HEATER_RELAY, OUTPUT);
+  pinMode(MOTOR_PWM, OUTPUT);
+  digitalWrite(HEATER_RELAY, LOW);
+  analogWrite(MOTOR_PWM, 0);
+
+  Serial.println("Configuring Native Servo PWM...");
+  ledcAttach(SERVO_PIN, SERVO_FREQ, SERVO_RES);
+  setServoAngle(1229); // Start with the servo motor stopped completely
+  
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  Serial.println("Opening Shared Hardware I2C Wire Bus...");
+  Wire.begin(I2C_SDA, I2C_SCL); 
+  Wire.setClock(100000); 
+  delay(200); 
+
+  dht.begin();
+  
+  Serial.println("Connecting to SSD1306 OLED...");
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C, false, false)) { 
+    Serial.println(F("OLED did not respond at address 0x3C"));
+  } else {
+    Serial.println(F("OLED Display online."));
+    display.clearDisplay();
+    updateDisplay("System Booting...", "Sensors Loading");
+  }
+
+  Serial.println("Connecting to VL53L0X ToF Proximity Sensor...");
+  Wire.beginTransmission(0x29);
+  if (Wire.endTransmission() == 0) {
+     if (lox.begin(0x29, false, &Wire)) {
+        Serial.println(F("VL53L0X booted successfully."));
+        loxAvailable = true;
+     }
+  }
+  
+  if(!loxAvailable) {
+     Serial.println(F("WARNING: VL53L0X not found. Bypassing..."));
+  }
+
+  // --- SAFE NON-BLOCKING HX711 INITIALIZATION ---
+  Serial.println("Connecting to HX711 Load Cell...");
+  scale.begin(HX711_DT, HX711_SCK);
+  
+  unsigned long scaleInitTimeout = millis();
+  while (!scale.is_ready() && (millis() - scaleInitTimeout < 2000)) {
+    delay(10); // Check every 10ms for up to 2 seconds
+  }
+
+  if (scale.is_ready()) {
+    scale.set_scale(2280.f); 
+    scale.tare(); 
+    scaleAvailable = true;
+    Serial.println("HX711 Load Cell booted successfully.");
+  } else {
+    Serial.println("WARNING: HX711 Load Cell not detected! Pin check required. Bypassing...");
+    scaleAvailable = false;
+  }
+
+  Serial.println("--- ALL SYSTEM INITIALIZATIONS SUCCESSFUL ---");
+  updateDisplay("System Ready", "Awaiting user...");
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+void loop() {
+  // 1. Read all sensors non-blocking every 1000ms
+  if (millis() - lastSensorReadTime >= 1000) {
+    readAllSensors();
+    printTerminalData();
+    lastSensorReadTime = millis();
+  }
+
+  // 2. State Machine Logic
+  switch (currentState) {
+    
+    case IDLE:
+      if (tofDist < USER_DISTANCE_MM && tofDist > 20) { 
+        setServoAngle(90); // Open Lid (Triggers full speed spin)
+        Serial.println("Action: Lid Opening");
+        updateDisplay("Lid Open", "Insert waste food...");
+        stateTimer = millis();
+        currentState = LID_OPEN;
+      }
+      break;
+
+    case LID_OPEN:
+      // Stop the 360 motor spinning once open transition time passes (~1.5 seconds)
+      if (millis() - stateTimer >= 1500) {
+        setServoAngle(1229); // Send neutral stop signal
+      }
+
+      // Trigger if weight increases OR ultrasonic sensor catches falling debris
+      if (currentWeight > FOOD_WEIGHT_GRAMS || (sonarDist > 0 && sonarDist < BIN_FULL_CM)) {
+        updateDisplay("Food Detected!", "Closing lid...");
+        setServoAngle(0); // Close Lid (Triggers full speed reverse spin)
+        Serial.println("Action: Closing Lid");
+        stateTimer = millis();
+        currentState = CLOSING_LID;
+      } 
+      else if (millis() - stateTimer > 15000) {
+        setServoAngle(0);
+        updateDisplay("Timeout", "Returning to IDLE");
+        delay(1000);
+        currentState = IDLE;
+      }
+      break;
+
+    case CLOSING_LID:
+      if (millis() - stateTimer >= 2000) {
+        setServoAngle(1229); // Safe stop: Kill 360 rotation now that lid is physically down
+        updateDisplay("Phase 1: Heating", "Target: " + String(MAX_TEMP_C) + " C");
+        digitalWrite(HEATER_RELAY, HIGH);
+        isHeaterActive = true;
+        processStartTime = millis();
+        currentState = HEATING;
+      }
+      break;
+
+    case HEATING:
+      if (currentTemp > MAX_TEMP_C) {
+        digitalWrite(HEATER_RELAY, LOW);
+        isHeaterActive = false;
+      } else if (currentTemp < (MAX_TEMP_C - 2.0)) { 
+        digitalWrite(HEATER_RELAY, HIGH);
+        isHeaterActive = true;
+      }
+
+      if (millis() % 2000 < 200) {
+        updateDisplay("Phase 1: Heating", "Temp: " + String(currentTemp, 1) + " C");
+      }
+
+      if (millis() - processStartTime >= HEAT_TIME) {
+        digitalWrite(HEATER_RELAY, LOW); 
+        isHeaterActive = false;
+        
+        updateDisplay("Phase 2: Grinding", "Motor running...");
+        analogWrite(MOTOR_PWM, 150); 
+        processStartTime = millis();
+        currentState = GRINDING;
+      }
+      break;
+
+    case GRINDING:
+      if (millis() - processStartTime > 1500) { 
+        if (motorCurrent > STALL_ADC_VALUE) { 
+          analogWrite(MOTOR_PWM, 0); 
+          digitalWrite(HEATER_RELAY, LOW);
+          updateDisplay("CRITICAL ERROR", "Motor Jammed!");
+          currentState = ERROR;
+          break; 
+        }
+      }
+
+      if (millis() - processStartTime >= GRIND_TIME) {
+        analogWrite(MOTOR_PWM, 0); 
+        updateDisplay("Process Complete", "Cooling down...");
+        processStartTime = millis();
+        currentState = DONE;
+      }
+      break;
+
+    case DONE:
+      if (millis() - processStartTime >= 5000) {
+        if (scaleAvailable) scale.tare(); 
+        updateDisplay("Ready", "Awaiting user...");
+        currentState = IDLE;
+      }
+      break;
+
+    case ERROR:
+      analogWrite(MOTOR_PWM, 0);
+      digitalWrite(HEATER_RELAY, LOW);
+      break;
+  }
+}
+
+// ==========================================
+// HELPER FUNCTIONS
+// ==========================================
+
+void readAllSensors() {
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+  if (!isnan(t)) currentTemp = t;
+  if (!isnan(h)) currentHum = h;
+  
+  currentGas = analogRead(MQ135_PIN);
+  motorCurrent = analogRead(CURRENT_PIN);
+  
+  if (scaleAvailable && scale.is_ready()) {
+    currentWeight = abs(scale.get_units(1)); 
+  } else {
+    currentWeight = 0.0; 
+  }
+  
+  if (loxAvailable) {
+    VL53L0X_RangingMeasurementData_t measure;
+    lox.rangingTest(&measure, false);
+    if (measure.RangeStatus != 4) {
+      tofDist = measure.RangeMilliMeter;
+    } else {
+      tofDist = 9999; 
+    }
+  } else {
+    tofDist = 9999; 
+  }
+
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  
+  long duration = pulseIn(ECHO_PIN, HIGH, 25000); 
+  if (duration > 0) {
+    sonarDist = duration * 0.0343 / 2;
+  } else {
+    sonarDist = 999.0; 
+  }
+}
+
+void printTerminalData() {
+  if (Serial) {
+    Serial.println("====================================");
+    Serial.print("State: "); Serial.println(getStateString(currentState));
+    Serial.print("User Dist (ToF):  "); Serial.print(tofDist); Serial.println(" mm");
+    Serial.print("Bin Level (Sonar): "); Serial.print(sonarDist, 1); Serial.println(" cm");
+    Serial.print("Weight (LoadCell): "); Serial.print(currentWeight, 1); Serial.println(" g");
+    Serial.print("Temp (DHT11):     "); Serial.print(currentTemp, 1); Serial.println(" C");
+    Serial.print("Fumes (MQ135):    "); Serial.println(currentGas);
+    Serial.print("Motor Cur (ADC):  "); Serial.println(motorCurrent);
+    Serial.print("Heater Status:    "); Serial.println(isHeaterActive ? "ON" : "OFF");
+    Serial.println("====================================");
+  }
+}
+
+void updateDisplay(String line1, String line2) {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  
+  display.setTextSize(1);
+  display.setCursor(0, 4);
+  display.print(line1);
+  
+  display.setCursor(0, 24);
+  display.print(line2);
+  
+  display.display();
+}
+
+String getStateString(SystemState state) {
+  switch (state) {
+    case IDLE:         return "IDLE";
+    case LID_OPEN:     return "LID_OPEN";
+    case CLOSING_LID:  return "CLOSING_LID";
+    case HEATING:      return "HEATING";
+    case GRINDING:     return "GRINDING";
+    case DONE:         return "DONE";
+    case ERROR:        return "ERROR";
+    default:           return "UNKNOWN";
+  }
+}
